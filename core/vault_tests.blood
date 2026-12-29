@@ -1,0 +1,223 @@
+namespace core
+
+test "create empty file under parent" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bv-create") { root =>
+            let .Ok(v) = open_vault(root) else {
+                assert false
+            }
+            let dir = v.mkdir(ROOT_ENTRY_ID, "inbox")?
+            let id = v.create_file(dir, "note.txt")?
+            let st = v.stat(id)?
+            assert st.is_dir == 0
+            assert st.original_size == 0
+            assert st.stored_size == 0
+            let json = v.list_children_json(dir)
+            assert json.contains("note.txt")
+        }?
+    }
+}
+
+test "vault-wide stats compression and dedup" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bv-vstats") { root =>
+            let .Ok(v) = open_vault(root) else {
+                assert false
+            }
+            let text = std.text.join(
+                Vec.filled<str>(30, "bloodfile vault stats line.\n"),
+                "",
+            )
+            let src = std.path.join(root, "one.txt")
+            std.sys.write_text(src, text)?
+            let _a = v.import_file(ROOT_ENTRY_ID, "a.txt", src)?
+            let _b = v.import_file(ROOT_ENTRY_ID, "b.txt", src)?
+            let vs = v.vault_stats()
+            assert vs.file_count >= 2
+            assert vs.total_original_bytes >= text.len() * 2
+            assert vs.total_stored_bytes < vs.total_original_bytes
+            assert vs.unique_chunks >= 1
+            assert vs.total_chunk_refs >= 2
+            assert vs.dedup_saved_bytes > 0
+            let ratio = vs.total_stored_bytes.to_f64() / vs.total_original_bytes.to_f64()
+            assert ratio < 0.75
+        }?
+    }
+}
+
+test "compressible text round-trip and ratio" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bv-text") { root =>
+            let .Ok(v) = open_vault(root) else {
+                assert false
+            }
+            let text = std.text.join(
+                Vec.filled<str>(40, "bloodfile compresses repeating text.\n"),
+                "",
+            )
+            let src = std.path.join(root, "src.txt")
+            std.sys.write_text(src, text)?
+            let dir = v.mkdir(ROOT_ENTRY_ID, "docs")?
+            let id = v.import_file(dir, "readme.txt", src)?
+            let st = v.stat(id)?
+            assert st.original_size > 0
+            assert st.stored_size < st.original_size
+            assert st.compressed_chunks > 0
+            let ratio = compressible_ratio(text)
+            assert ratio < 0.5
+            let dst = std.path.join(root, "out.txt")
+            v.export_file(id, dst)?
+            let got = std.sys.Fs.read_text(dst)?
+            assert got == text
+        }?
+    }
+}
+
+test "incompressible random smart-skip" (seed: u64) {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bv-rand") { root =>
+            let .Ok(v) = open_vault(root) else {
+                assert false
+            }
+            let buf = Vec.filled<u8>(CHUNK_SIZE, 0u8)
+            fill_pseudo(mut buf.view_of_mut(), seed, 0)
+            let src = std.path.join(root, "rnd.bin")
+            std.sys.Fs.write(src, buf)?
+            let id = v.import_file(ROOT_ENTRY_ID, "rnd.bin", src)?
+            let st = v.stat(id)?
+            let header = CHUNK_HEADER_LEN
+            assert st.stored_size <= st.original_size + header + 64
+            assert st.compressed_chunks + st.raw_chunks >= 1
+        }?
+    }
+}
+
+test "dedup duplicate imports" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bv-dedup") { root =>
+            let .Ok(v) = open_vault(root) else {
+                assert false
+            }
+            let payload = "shared chunk payload for dedup test\n"
+            let src = std.path.join(root, "a.txt")
+            std.sys.write_text(src, payload)?
+            let a = v.import_file(ROOT_ENTRY_ID, "a.txt", src)?
+            let b = v.import_file(ROOT_ENTRY_ID, "b.txt", src)?
+            assert a != b
+            let saved = v.dedup_saved_bytes()
+            assert saved > 0
+        }?
+    }
+}
+
+test "random access read boundaries" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bv-read") { root =>
+            let .Ok(v) = open_vault(root) else {
+                assert false
+            }
+            let data = Vec.filled<u8>(CHUNK_SIZE * 2 + 17, 0u8)
+            loop (i: u64 = 0) {
+                if i >= data.len() { break }
+                data[i] = (i % 251).to_u8()
+                continue(i + 1)
+            }
+            let src = std.path.join(root, "big.bin")
+            std.sys.Fs.write(src, data)?
+            let id = v.import_file(ROOT_ENTRY_ID, "big.bin", src)?
+            let s0 = v.read_range(id, 0, 8)?
+            let s1 = v.read_range(id, CHUNK_SIZE - 3, 8)?
+            let s2 = v.read_range(id, CHUNK_SIZE + 5, 8)?
+            let s3 = v.read_range(id, data.len() - 1, 8)?
+            assert s0[0] == data[0]
+            assert s1[0] == data[CHUNK_SIZE - 3]
+            assert s2[0] == data[CHUNK_SIZE + 5]
+            assert s3[0] == data[data.len() - 1]
+        }?
+    }
+}
+
+test "partial write truncate persistence" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bv-persist") { root =>
+            let .Ok(v) = open_vault(root) else {
+                assert false
+            }
+            let file = std.path.join(root, "seed.txt")
+            std.sys.write_text(file, "hello world")?
+            let id = v.import_file(ROOT_ENTRY_ID, "f.txt", file)?
+            write_at_inner(mut v, id, 6, b"blood")?
+            truncate_inner(mut v, id, 8)?
+            let .Ok(v2) = open_vault(root) else {
+                assert false
+            }
+            let buf = v2.read_range(id, 0, 64)?
+            assert std.text.from_utf8_lossy(buf.view_of()) == "hello bl"
+        }?
+    }
+}
+
+test "delete mkdir search list" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bv-ops") { root =>
+            let .Ok(v) = open_vault(root) else {
+                assert false
+            }
+            let photos = v.mkdir(ROOT_ENTRY_ID, "Photos")?
+            let notes = v.mkdir(ROOT_ENTRY_ID, "notes")?
+            let f = std.path.join(root, "x.txt")
+            std.sys.write_text(f, "x")?
+            v.import_file(photos, "Pic.JPG", f)?
+            let json = v.list_children_json(ROOT_ENTRY_ID)
+            assert json.contains("Photos")
+            let found = v.search_json(ROOT_ENTRY_ID, "pic")
+            assert found.contains("Pic.JPG")
+            v.delete_entry(notes)?
+            v.delete_entry(photos)?
+            let json2 = v.list_children_json(ROOT_ENTRY_ID)
+            assert !json2.contains("Photos")
+            let saved_after = v.dedup_saved_bytes()
+            assert saved_after == 0
+        }?
+    }
+}
+
+test "4mb streaming import read timing" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bv-perf") { root =>
+            let .Ok(v) = open_vault(root) else {
+                assert false
+            }
+            let size = 4u64 * 1024u64 * 1024u64
+            let src = std.path.join(root, "big4m.bin")
+            let chunk = Vec.filled<u8>(CHUNK_SIZE, 0x5au8)
+            let big = Vec.new<u8>()
+            loop {
+                if big.len() >= size { break }
+                let rem = size - big.len()
+                if rem >= CHUNK_SIZE {
+                    big.push_bytes(chunk.view_of())
+                } else {
+                    big.push_bytes(chunk.view_of()[0..rem])
+                }
+            }
+            std.sys.Fs.write(src, big)?
+            let t0 = std.perf.now_ns()
+            let id = v.import_file(ROOT_ENTRY_ID, "video.bin", src)?
+            let t1 = std.perf.now_ns()
+            let probe = v.read_range(id, CHUNK_SIZE * 3 + 100, 4096)?
+            let head = v.read_range(id, 0, 16)?
+            let mid = v.read_range(id, size / 2, 32)?
+            let tail = v.read_range(id, size - 48, 48)?
+            let t2 = std.perf.now_ns()
+            assert probe.len() == 4096
+            assert head[0] == 0x5au8
+            assert mid[0] == 0x5au8
+            assert tail[tail.len() - 1] == 0x5au8
+            let import_ms = (t1 - t0) / 1_000_000u64
+            let read_ms = (t2 - t1) / 1_000_000u64
+            assert import_ms < 30_000u64
+            assert read_ms < 5_000u64
+        }?
+    }
+}

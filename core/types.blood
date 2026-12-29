@@ -1,0 +1,118 @@
+namespace core
+
+@derive(std.Json)
+pub struct IndexEntry {
+    id: u64,
+    parent_id: u64,
+    name: str,
+    is_dir: bool,
+    mtime_secs: u64,
+    size: u64,
+    chunks: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct VaultIndex {
+    next_entry_id: u64,
+    entries: Vec<IndexEntry>,
+    chunk_refs: Vec<ChunkRefRow>,
+}
+
+@derive(std.Json)
+pub struct ChunkRefRow {
+    hash_hex: str,
+    refcount: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct BloodVaultStats {
+    file_count: u64,
+    dir_count: u64,
+    total_original_bytes: u64,
+    total_stored_bytes: u64,
+    unique_chunks: u64,
+    total_chunk_refs: u64,
+    dedup_saved_bytes: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct BloodVaultStat {
+    entry_id: u64,
+    parent_id: u64,
+    is_dir: u32,
+    original_size: u64,
+    stored_size: u64,
+    compressed_chunks: u64,
+    raw_chunks: u64,
+    mtime_secs: u64,
+}
+
+pub struct Entry {
+    id: u64,
+    parent_id: u64,
+    name: str,
+    is_dir: bool,
+    mtime_secs: u64,
+    size: u64,
+    chunks: Vec<[u8; 32]>,
+}
+
+pub fn hash_to_hex(h: [u8; 32]) -> str {
+    let v = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= 32 { break }
+        v.push(h[i])
+        continue(i + 1)
+    }
+    std.text.to_hex(v)
+}
+
+pub fn hex_to_hash(hex: str) -> [u8; 32] fails { std.Malformed } {
+    let bytes = std.text.from_hex(hex)?
+    if bytes.len() != 32 {
+        fail std.Malformed { at: 0 }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    loop (i: u64 = 0) {
+        if i >= 32 { break }
+        out[i] = bytes[i]
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn index_entry_from(e: Entry) -> IndexEntry {
+    let hexes = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= e.chunks.len() { break }
+        hexes.push(hash_to_hex(e.chunks[i]))
+        continue(i + 1)
+    }
+    IndexEntry {
+        id: e.id,
+        parent_id: e.parent_id,
+        name: e.name.clone(),
+        is_dir: e.is_dir,
+        mtime_secs: e.mtime_secs,
+        size: e.size,
+        chunks: hexes,
+    }
+}
+
+pub fn entry_from_index(row: IndexEntry) -> Entry fails { std.Malformed } {
+    let chunks = Vec.new<[u8; 32]>()
+    loop (i: u64 = 0) {
+        if i >= row.chunks.len() { break }
+        chunks.push(hex_to_hash(row.chunks[i])?)
+        continue(i + 1)
+    }
+    Entry {
+        id: row.id,
+        parent_id: row.parent_id,
+        name: row.name.clone(),
+        is_dir: row.is_dir,
+        mtime_secs: row.mtime_secs,
+        size: row.size,
+        chunks: chunks,
+    }
+}
