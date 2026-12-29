@@ -66,6 +66,9 @@ object VaultRepository {
     return id
   }
 
+  fun importFile(context: Context, parentId: Long, name: String, src: File): Long =
+    importFromPath(context, parentId, name, src)
+
   fun importFromPath(context: Context, parentId: Long, name: String, src: File): Long {
     val id = BloodVaultNative.importFile(h(context), parentId, name, src.absolutePath)
     if (id < 0) throw VaultException("import failed: $id")
