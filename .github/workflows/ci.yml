@@ -77,6 +77,18 @@ jobs:
         env:
           ANDROID_HOME: ${{ env.ANDROID_HOME }}
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+          BLOODFILE_KEYSTORE_BASE64: ${{ secrets.BLOODFILE_KEYSTORE_BASE64 }}
+          BLOODFILE_KEYSTORE_PASSWORD: ${{ secrets.BLOODFILE_KEYSTORE_PASSWORD }}
+          BLOODFILE_KEY_ALIAS: ${{ secrets.BLOODFILE_KEY_ALIAS }}
+          BLOODFILE_KEY_PASSWORD: ${{ secrets.BLOODFILE_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
+          if [[ -n "${BLOODFILE_KEYSTORE_BASE64:-}" ]]; then
+            echo "$BLOODFILE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            export BLOODFILE_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          fi
           ./gradlew test assembleRelease
+
+      - name: Cleanup release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
