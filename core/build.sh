@@ -4,9 +4,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-export PATH="/home/box/.blood/bin:/workspace/android-sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin:${PATH:-}"
-export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-/workspace/android-sdk/ndk/27.2.12479018}"
 export ANDROID_HOME="${ANDROID_HOME:-/workspace/android-sdk}"
+export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.2.12479018}"
+NDK_LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+export PATH="$NDK_LLVM_BIN:${PATH:-}"
+if ! command -v blood >/dev/null 2>&1; then
+  if [[ -x "$HOME/.blood/blood" ]]; then
+    export PATH="$HOME/.blood:$PATH"
+  elif [[ -d "$HOME/.blood/bin" ]]; then
+    export PATH="$HOME/.blood/bin:$PATH"
+  elif [[ -d "$HOME/.blood" ]]; then
+    export PATH="$HOME/.blood:$PATH"
+  fi
+fi
 
 HEADER="$ROOT/include/bloodfile_core.h"
 SO="$ROOT/../android/app/src/main/jniLibs/arm64-v8a/libbloodfile_core.so"
@@ -26,7 +36,11 @@ blood build . \
   -o "$SO"
 
 file "$SO"
-nm -g --defined-only "$SO" | rg 'blood_vault_' || true
+if command -v llvm-nm >/dev/null 2>&1; then
+  llvm-nm -g --defined-only "$SO" | grep 'blood_vault_' || true
+else
+  nm -g --defined-only "$SO" | grep 'blood_vault_' || true
+fi
 
 echo "Built $SO"
 echo "Header $HEADER"
