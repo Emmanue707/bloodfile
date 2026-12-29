@@ -1,0 +1,1 @@
+# BloodFile release — minify off by default

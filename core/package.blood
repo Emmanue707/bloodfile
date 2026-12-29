@@ -1,0 +1,8 @@
+Package {
+    name: "core"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: ["blood_vault_*"]
+    }
+}

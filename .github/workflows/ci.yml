@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  blood-and-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK and NDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$HOME/Android/Sdk}"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          if [[ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/android-cmdline-tools.zip
+            rm -rf /tmp/android-cmdline-tools
+            unzip -q /tmp/android-cmdline-tools.zip -d /tmp/android-cmdline-tools
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv /tmp/android-cmdline-tools/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+          fi
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          export PATH="$SDK_ROOT/cmdline-tools/latest/bin:$PATH"
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null
+          set -o pipefail
+          sdkmanager "platform-tools" "platforms;android-35" "cmake;3.22.1" "ndk;27.2.12479018"
+          NDK_HOME="$SDK_ROOT/ndk/27.2.12479018"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood v0.0.26
+        run: |
+          mkdir -p "$HOME/.blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          rm -f /tmp/blood.tar.gz
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+
+      - name: Blood check, lint, test
+        working-directory: core
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build libbloodfile_core for arm64 Android
+        working-directory: core
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          mkdir -p ../android/app/src/main/jniLibs/arm64-v8a include
+          blood build . \
+            --release \
+            --emit cdylib \
+            --emit-header include/bloodfile_core.h \
+            --target aarch64-linux-android \
+            -o ../android/app/src/main/jniLibs/arm64-v8a/libbloodfile_core.so
+
+      - name: Gradle test and release APK
+        working-directory: android
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          chmod +x gradlew
+          ./gradlew test assembleRelease

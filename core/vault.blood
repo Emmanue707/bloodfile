@@ -1,0 +1,871 @@
+namespace core
+
+pub struct Vault {
+    dir: str,
+    entries: Map<u64, Entry>,
+    chunk_refs: Map<str, u64>,
+    next_entry_id: u64,
+    cache: ChunkCache,
+    z_compress: std.compress.zstd.CompressScratch,
+    z_decompress: std.compress.zstd.DecompressScratch,
+}
+
+@derive(Copy)
+pub enum VaultError {
+    NotFound,
+    BadArg,
+    Io,
+    Corrupt,
+}
+
+pub fn VaultError.to_ffi(e: VaultError) -> i64 {
+    match e {
+        .NotFound => ERR_NOT_FOUND,
+        .BadArg => ERR_BAD_ARG,
+        .Io => ERR_IO,
+        .Corrupt => ERR_GENERIC,
+    }
+}
+
+pub fn vault_chunk_path(dir: str, hash: [u8; 32]) -> str {
+    std.path.join(dir, std.path.join(CHUNKS_DIR, hash_to_hex(hash)))
+}
+
+pub fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { return 0 }
+    ns.to_u64() / 1_000_000_000u64
+}
+
+pub fn load_index(dir: str) -> Vault needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let index_path = std.path.join(dir, INDEX_FILE)
+    if !std.sys.Fs.exists(index_path)? {
+        return init_fresh_vault(dir)?
+    }
+    let text = std.sys.Fs.read_text(index_path)?
+    let idx = std.json.decode<VaultIndex>(text)?
+    let entries = Map.new<u64, Entry>()
+    loop (i: u64 = 0) {
+        if i >= idx.entries.len() { break }
+        let e = entry_from_index(idx.entries[i].clone())?
+        entries.insert(e.id, e)
+        continue(i + 1)
+    }
+    let refs = Map.new<str, u64>()
+    loop (j: u64 = 0) {
+        if j >= idx.chunk_refs.len() { break }
+        refs.insert(idx.chunk_refs[j].hash_hex.clone(), idx.chunk_refs[j].refcount)
+        continue(j + 1)
+    }
+    Vault {
+        dir: dir.clone(),
+        entries: entries,
+        chunk_refs: refs,
+        next_entry_id: idx.next_entry_id,
+        cache: ChunkCache.new(),
+        z_compress: std.compress.zstd.CompressScratch.new(),
+        z_decompress: std.compress.zstd.DecompressScratch.new(),
+    }
+}
+
+pub fn init_fresh_vault(dir: str) -> Vault needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, CHUNKS_DIR))?
+    let root = Entry {
+        id: ROOT_ENTRY_ID,
+        parent_id: 0,
+        name: "",
+        is_dir: true,
+        mtime_secs: now_secs(),
+        size: 0,
+        chunks: Vec.new<[u8; 32]>(),
+    }
+    let entries = Map.new<u64, Entry>()
+    entries.insert(ROOT_ENTRY_ID, root)
+    let v = Vault {
+        dir: dir.clone(),
+        entries: entries,
+        chunk_refs: Map.new<str, u64>(),
+        next_entry_id: ROOT_ENTRY_ID + 1,
+        cache: ChunkCache.new(),
+        z_compress: std.compress.zstd.CompressScratch.new(),
+        z_decompress: std.compress.zstd.DecompressScratch.new(),
+    }
+    v.persist()?
+    v
+}
+
+pub fn open_vault(dir: str) -> Result<Vault, VaultError> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        .Ok(load_index(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(.Io),
+        std.Malformed { .. } => .Err(.Corrupt),
+        std.json.Bad { .. } => .Err(.Corrupt),
+    }
+}
+
+pub fn save_vault(mut v: Vault) -> Result<(), VaultError> needs { std.sys.Fs } {
+    try {
+        v.persist()?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(.Io),
+    }
+}
+
+pub fn Vault.persist(mut v: Vault) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = Vec.new<IndexEntry>()
+    v.entries.for_each { _id, e =>
+        rows.push(index_entry_from(e))
+    }
+    let refs = Vec.new<ChunkRefRow>()
+    v.chunk_refs.for_each { hex, rc =>
+        refs.push(ChunkRefRow { hash_hex: hex.clone(), refcount: rc })
+    }
+    let idx = VaultIndex { next_entry_id: v.next_entry_id, entries: rows, chunk_refs: refs }
+    let text = std.json.encode(idx)
+    let tmp = std.path.join(v.dir, INDEX_TMP)
+    let final_path = std.path.join(v.dir, INDEX_FILE)
+    std.sys.write_text(tmp, text)?
+    std.sys.Fs.rename(tmp, final_path)?
+}
+
+pub fn Vault.entry(v: Vault, id: u64) -> Result<Entry, VaultError> {
+    match v.entries.get_cloned(id) {
+        .Some(e) => .Ok(e),
+        .None => .Err(.NotFound),
+    }
+}
+
+pub fn Vault.incref(mut v: Vault, hash: [u8; 32]) {
+    let hex = hash_to_hex(hash)
+    match v.chunk_refs.get_view(hex) {
+        .Some(rc) => {
+            v.chunk_refs.insert(hex, rc + 1)
+        },
+        .None => {
+            v.chunk_refs.insert(hex, 1)
+        },
+    }
+}
+
+pub fn Vault.decref(mut v: Vault, hash: [u8; 32]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hex = hash_to_hex(hash)
+    match v.chunk_refs.lookup(hex) {
+        .None => false,
+        .Some(rc) => {
+            if rc <= 1 {
+                v.chunk_refs.remove(hex)
+                let path = vault_chunk_path(v.dir, hash)
+                if std.sys.Fs.exists(path)? {
+                    std.sys.Fs.remove(path)?
+                }
+                true
+            } else {
+                v.chunk_refs.insert(hex, rc - 1)
+                false
+            }
+        },
+    }
+}
+
+pub fn Vault.store_chunk(mut v: Vault, raw: [u8]) -> Result<[u8; 32], VaultError> needs { std.sys.Fs } {
+    let hash = blake3_chunk(raw)
+    let hex = hash_to_hex(hash)
+    v.incref(hash)
+    let rc = match v.chunk_refs.lookup(hex) {
+        .Some(n) => n,
+        .None => 0,
+    }
+    if rc > 1 {
+        .Ok(hash)
+    } else {
+        let payload = compress_chunk_zstd(raw, mut v.z_compress)
+        let stored_bytes = if payload.codec == CODEC_RAW {
+            raw
+        } else {
+            payload.bytes.view_of()
+        }
+        let file_bytes = encode_chunk_on_disk(payload.codec, payload.raw_len, stored_bytes)
+        let path = vault_chunk_path(v.dir, hash)
+        try {
+            std.sys.Fs.write(path, file_bytes)?
+            .Ok(hash)
+        } catch {
+            std.sys.IoError { .. } => .Err(.Io),
+        }
+    }
+}
+
+pub fn compress_chunk_zstd(raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> ChunkPayload {
+    let zout = Vec.new<u8>()
+    std.compress.zstd.compress_with_scratch_into(raw, mut scratch, mut zout)
+    if zout.len() >= raw.len() {
+        let rawv = Vec.new<u8>()
+        rawv.push_bytes(raw)
+        ChunkPayload { codec: CODEC_RAW, raw_len: raw.len(), bytes: rawv }
+    } else {
+        ChunkPayload { codec: CODEC_ZSTD, raw_len: raw.len(), bytes: zout }
+    }
+}
+
+pub fn Vault.load_chunk(mut v: Vault, hash: [u8; 32]) -> Result<Vec<u8>, VaultError> needs { std.sys.Fs } {
+    try {
+        if v.cache.get(hash) is .Some(d) {
+            .Ok(d)
+        } else {
+            let path = vault_chunk_path(v.dir, hash)
+            let data = std.sys.Fs.read(path)?
+            let payload = decode_chunk_file(data.view_of())?
+            let raw = decompress_chunk(move payload)?
+            v.cache.put(hash, raw.clone())
+            .Ok(raw)
+        }
+    } catch {
+        std.sys.IoError { .. } => .Err(.Io),
+        _ => .Err(.Corrupt),
+    }
+}
+
+pub fn Vault.chunk_disk_size(v: Vault, hash: [u8; 32]) -> u64 needs { std.sys.Fs } {
+    let path = vault_chunk_path(v.dir, hash)
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        0
+    } else {
+        let data = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => Vec.new<u8>()
+        }
+        if data.is_empty() {
+            0
+        } else {
+            chunk_stored_size_on_disk(data.view_of())
+        }
+    }
+}
+
+pub fn Vault.create_file(mut v: Vault, parent_id: u64, name: str) -> Result<u64, VaultError> needs { std.sys.Fs, std.sys.Clock } {
+    if name.len() == 0 {
+        return .Err(.BadArg)
+    }
+    let parent = v.entry(parent_id)?
+    if !parent.is_dir {
+        return .Err(.BadArg)
+    }
+    let id = v.next_entry_id
+    v.next_entry_id += 1
+    let e = Entry {
+        id: id,
+        parent_id: parent_id,
+        name: name.clone(),
+        is_dir: false,
+        mtime_secs: now_secs(),
+        size: 0,
+        chunks: Vec.new<[u8; 32]>(),
+    }
+    v.entries.insert(id, e)
+    save_vault(mut v)?
+    .Ok(id)
+}
+
+pub fn Vault.mkdir(mut v: Vault, parent_id: u64, name: str) -> Result<u64, VaultError> needs { std.sys.Fs, std.sys.Clock } {
+    if name.len() == 0 {
+        return .Err(.BadArg)
+    }
+    let parent = v.entry(parent_id)?
+    if !parent.is_dir {
+        return .Err(.BadArg)
+    }
+    let id = v.next_entry_id
+    v.next_entry_id += 1
+    let e = Entry {
+        id: id,
+        parent_id: parent_id,
+        name: name.clone(),
+        is_dir: true,
+        mtime_secs: now_secs(),
+        size: 0,
+        chunks: Vec.new<[u8; 32]>(),
+    }
+    v.entries.insert(id, e)
+    save_vault(mut v)?
+    .Ok(id)
+}
+
+pub fn Vault.import_file(mut v: Vault, parent_id: u64, name: str, src: str) -> Result<u64, VaultError> needs { std.sys.Fs, std.sys.Clock } {
+    if name.len() == 0 {
+        return .Err(.BadArg)
+    }
+    let parent = v.entry(parent_id)?
+    if !parent.is_dir {
+        return .Err(.BadArg)
+    }
+    try {
+        let fd = std.sys.Fs.open(src, .Read)?
+        import_from_fd(mut v, parent_id, name, fd)?
+    } catch {
+        std.sys.IoError { .. } => .Err(.Io),
+    }
+}
+
+pub fn import_from_fd(mut v: Vault, parent_id: u64, name: str, move fd: std.os.Fd) -> Result<u64, VaultError> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move fd)?
+    let chunks = Vec.new<[u8; 32]>()
+    let total = 0u64
+    loop {
+        let b = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+        let n = std.sys.Fs.read_some_max(fd, mut b, CHUNK_SIZE)?
+        if n == 0 {
+            break
+        }
+        let slice = b.view_of()[0..n]
+        let h = v.store_chunk(slice)?
+        chunks.push(h)
+        total += n
+    }
+    let id = v.next_entry_id
+    v.next_entry_id += 1
+    let e = Entry {
+        id: id,
+        parent_id: parent_id,
+        name: name.clone(),
+        is_dir: false,
+        mtime_secs: now_secs(),
+        size: total,
+        chunks: chunks,
+    }
+    v.entries.insert(id, e)
+    save_vault(mut v)?
+    .Ok(id)
+}
+
+pub fn Vault.export_file(mut v: Vault, entry_id: u64, dst: str) -> Result<(), VaultError> needs { std.sys.Fs } {
+    let e = v.entry(entry_id)?
+    if e.is_dir {
+        return .Err(.BadArg)
+    }
+    let out = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= e.chunks.len() { break }
+        let raw = v.load_chunk(e.chunks[i])?
+        out.push_bytes(raw.view_of())
+        continue(i + 1)
+    }
+    try {
+        loop {
+            if out.len() <= e.size { break }
+            let _drop = out.pop()?
+        }
+        std.sys.Fs.write(dst, out)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(.Io),
+        std.NotFound { .. } => .Err(.Corrupt),
+    }
+}
+
+pub fn Vault.delete_entry(mut v: Vault, entry_id: u64) -> Result<(), VaultError> needs { std.sys.Fs } {
+    try {
+        delete_entry_inner(mut v, entry_id)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(.Io),
+    }
+}
+
+pub fn delete_entry_inner(mut v: Vault, entry_id: u64) -> Result<(), VaultError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if entry_id == ROOT_ENTRY_ID {
+        return .Err(.BadArg)
+    }
+    let e = v.entry(entry_id)?
+    if e.is_dir {
+        let to_delete = Vec.new<u64>()
+        v.entries.for_each { id, child =>
+            if child.parent_id == entry_id {
+                to_delete.push(id)
+            }
+        }
+        loop (i: u64 = 0) {
+            if i >= to_delete.len() { break }
+            delete_entry_inner(mut v, to_delete[i])?
+            continue(i + 1)
+        }
+    } else {
+        loop (c: u64 = 0) {
+            if c >= e.chunks.len() { break }
+            v.decref(e.chunks[c])?
+            continue(c + 1)
+        }
+    }
+    v.entries.remove(entry_id)
+    save_vault(mut v)?
+    .Ok(())
+}
+
+pub fn Vault.read_range(mut v: Vault, entry_id: u64, offset: u64, max_len: u64) -> Result<Vec<u8>, VaultError> needs { std.sys.Fs } {
+    let out_len = if max_len > CHUNK_SIZE { CHUNK_SIZE } else { max_len }
+    let buf = Vec.filled<u8>(out_len, 0u8)
+    let n = v.read_at(entry_id, offset, mut buf.view_of_mut())?
+    let slice = Vec.new<u8>()
+    slice.push_bytes(buf.view_of()[0..n])
+    .Ok(slice)
+}
+
+pub fn Vault.read_at(mut v: Vault, entry_id: u64, offset: u64, mut out: [u8]) -> Result<u64, VaultError> needs { std.sys.Fs } {
+    let e = v.entry(entry_id)?
+    if e.is_dir {
+        return .Err(.BadArg)
+    }
+    if offset >= e.size {
+        return .Ok(0)
+    }
+    let written = 0u64
+    let off = offset
+    loop {
+        if written >= out.len() || off >= e.size {
+            break
+        }
+        let ci = off / CHUNK_SIZE
+        if ci >= e.chunks.len() {
+            break
+        }
+        let raw = v.load_chunk(e.chunks[ci])?
+        let in_chunk = off % CHUNK_SIZE
+        let avail = raw.len() - in_chunk
+        let remain_file = e.size - off
+        let want = out.len() - written
+        let take_avail = avail
+        let take = if remain_file < take_avail {
+            if want < remain_file { want } else { remain_file }
+        } else {
+            if want < take_avail { want } else { take_avail }
+        }
+        loop (k: u64 = 0) {
+            if k >= take { break }
+            out[written + k] = raw[in_chunk + k]
+            continue(k + 1)
+        }
+        written += take
+        off += take
+    }
+    .Ok(written)
+}
+
+pub fn Vault.write_at(mut v: Vault, entry_id: u64, offset: u64, data: [u8]) -> Result<u64, VaultError> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        write_at_inner(mut v, entry_id, offset, data)?
+    } catch {
+        std.sys.IoError { .. } => .Err(.Io),
+    }
+}
+
+pub fn write_at_inner(mut v: Vault, entry_id: u64, offset: u64, data: [u8]) -> Result<u64, VaultError> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let e = v.entry(entry_id)?
+    if e.is_dir {
+        return .Err(.BadArg)
+    }
+    let end = offset + data.len()
+    let new_size = if end > e.size { end } else { e.size }
+    let chunks = e.chunks
+    let needed = (new_size + CHUNK_SIZE - 1) / CHUNK_SIZE
+    loop {
+        if chunks.len() >= needed { break }
+        let zero = Vec.new<u8>()
+        let h = v.store_chunk(zero.view_of())?
+        chunks.push(h)
+    }
+    let pos = offset
+    let di = 0u64
+    loop {
+        if di >= data.len() { break }
+        let ci = pos / CHUNK_SIZE
+        let in_chunk = pos % CHUNK_SIZE
+        let raw = v.load_chunk(chunks[ci])?
+        loop {
+            if raw.len() >= CHUNK_SIZE { break }
+            raw.push(0u8)
+        }
+        let left = data.len() - di
+        let space = CHUNK_SIZE - in_chunk
+        let step = if left > space { space } else { left }
+        loop (k: u64 = 0) {
+            if k >= step { break }
+            raw[in_chunk + k] = data[di + k]
+            continue(k + 1)
+        }
+        let old = chunks[ci]
+        v.decref(old)?
+        let nh = v.store_chunk(raw.view_of())?
+        chunks[ci] = nh
+        pos += step
+        di += step
+    }
+  let updated = Entry {
+        id: e.id,
+        parent_id: e.parent_id,
+        name: e.name,
+        is_dir: false,
+        mtime_secs: now_secs(),
+        size: new_size,
+        chunks: chunks,
+    }
+    v.entries.insert(entry_id, updated)
+    save_vault(mut v)?
+    .Ok(data.len())
+}
+
+pub fn Vault.truncate(mut v: Vault, entry_id: u64, new_size: u64) -> Result<(), VaultError> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        truncate_inner(mut v, entry_id, new_size)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(.Io),
+    }
+}
+
+pub fn truncate_inner(mut v: Vault, entry_id: u64, new_size: u64) -> Result<(), VaultError> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let e = v.entry(entry_id)?
+    if e.is_dir {
+        return .Err(.BadArg)
+    }
+    if new_size >= e.size {
+        return .Ok(())
+    }
+    let need = (new_size + CHUNK_SIZE - 1) / CHUNK_SIZE
+    let chunks = e.chunks
+    loop (i: u64 = need) {
+        if i >= chunks.len() { break }
+        v.decref(chunks[i])?
+        continue(i + 1)
+    }
+    chunks.truncate(need)
+    if need > 0 && new_size % CHUNK_SIZE != 0 {
+        let last = need - 1
+        let raw = v.load_chunk(chunks[last])?
+        loop {
+            if raw.len() >= CHUNK_SIZE { break }
+            raw.push(0u8)
+        }
+        loop (j: u64 = new_size % CHUNK_SIZE) {
+            if j >= CHUNK_SIZE { break }
+            raw[j] = 0
+            continue(j + 1)
+        }
+        let old = chunks[last]
+        v.decref(old)?
+        chunks[last] = v.store_chunk(raw.view_of())?
+    }
+    let updated = Entry {
+        id: e.id,
+        parent_id: e.parent_id,
+        name: e.name,
+        is_dir: false,
+        mtime_secs: now_secs(),
+        size: new_size,
+        chunks: chunks,
+    }
+    v.entries.insert(entry_id, updated)
+    save_vault(mut v)?
+    .Ok(())
+}
+
+pub fn Vault.stat(v: Vault, entry_id: u64) -> Result<BloodVaultStat, VaultError> needs { std.sys.Fs } {
+    let e = v.entry(entry_id)?
+    let stored = 0u64
+    let comp = 0u64
+    let rawc = 0u64
+    if !e.is_dir {
+        loop (i: u64 = 0) {
+            if i >= e.chunks.len() { break }
+            let path = vault_chunk_path(v.dir, e.chunks[i])
+            let data = std.sys.Fs.read(path) catch {
+                std.sys.IoError { .. } => return .Err(.Io),
+            }
+            stored += chunk_stored_size_on_disk(data.view_of())
+            if data.len() >= 5 {
+                let codec = data[4]
+                if codec == CODEC_ZSTD { comp += 1 } else { rawc += 1 }
+            }
+            continue(i + 1)
+        }
+    }
+    .Ok(BloodVaultStat {
+        entry_id: e.id,
+        parent_id: e.parent_id,
+        is_dir: if e.is_dir { 1 } else { 0 },
+        original_size: e.size,
+        stored_size: stored,
+        compressed_chunks: comp,
+        raw_chunks: rawc,
+        mtime_secs: e.mtime_secs,
+    })
+}
+
+pub fn Vault.list_children_json(v: Vault, parent_id: u64) -> str needs { std.sys.Fs } {
+    let items = Vec.new<str>()
+    v.entries.for_each { _id, e =>
+        if e.parent_id == parent_id {
+            if entry_list_json_row(v, e) is .Some(row) {
+                items.push(row)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        if i > 0 { out.push_str(",") }
+        out.push_str(items[i])
+        continue(i + 1)
+    }
+    out.push_str("]")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn entry_list_json_row(v: Vault, e: Entry) -> Option<str> needs { std.sys.Fs } {
+    match v.stat(e.id) {
+        .Err(_) => .None,
+        .Ok(st) => {
+            let path = entry_path(v, e.id)
+            let row = std.bytes.Bytes.new()
+            row.push_str("{")
+            row.push_str("\"id\":")
+            row.push_u64(e.id)
+            row.push_str(",\"name\":\"")
+            json_escape_into(mut row, e.name)
+            row.push_str("\",\"path\":\"")
+            json_escape_into(mut row, path)
+            row.push_str("\",\"is_dir\":")
+            if e.is_dir { row.push_str("true") } else { row.push_str("false") }
+            row.push_str(",\"original_size\":")
+            row.push_u64(st.original_size)
+            row.push_str(",\"stored_size\":")
+            row.push_u64(st.stored_size)
+            row.push_str(",\"compressed_chunks\":")
+            row.push_u64(st.compressed_chunks)
+            row.push_str(",\"raw_chunks\":")
+            row.push_u64(st.raw_chunks)
+            row.push_str(",\"mtime_secs\":")
+            row.push_u64(st.mtime_secs)
+            row.push_str("}")
+            .Some(std.text.from_utf8_lossy(row.view_of()))
+        },
+    }
+}
+
+pub fn json_escape_into(mut b: std.bytes.Bytes, s: str) {
+    loop (i: u64 = 0) {
+        if i >= s.len() { break }
+        let c = s.byte(i)
+        if c == '"' || c == '\\' {
+            b.push_byte('\\')
+        }
+        b.push_byte(c)
+        continue(i + 1)
+    }
+}
+
+pub fn entry_path(v: Vault, id: u64) -> str {
+    match v.entries.get_cloned(id) {
+        .None => "/",
+        .Some(e) => {
+            if e.id == ROOT_ENTRY_ID {
+                "/"
+            } else {
+                let parent = entry_path(v, e.parent_id)
+                if parent == "/" {
+                    std.path.join("/", e.name)
+                } else {
+                    std.path.join(parent, e.name)
+                }
+            }
+        },
+    }
+}
+
+pub fn ci_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0 || needle.len() > hay.len() {
+        return needle.len() == 0
+    }
+    loop (start: u64 = 0) {
+        if start + needle.len() > hay.len() { break }
+        let ok = true
+        loop (j: u64 = 0) {
+            if j >= needle.len() { break }
+            let a = hay.byte(start + j)
+            let b = needle.byte(j)
+            let ca = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+            let cb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if ca != cb {
+                ok = false
+                break
+            }
+            continue(j + 1)
+        }
+        if ok { return true }
+        continue(start + 1)
+    }
+    false
+}
+
+pub fn Vault.search_json(v: Vault, _parent_id: u64, query: str) -> str needs { std.sys.Fs } {
+    let items = Vec.new<str>()
+    v.entries.for_each { _id, e =>
+        if ci_contains(e.name, query) {
+            if entry_search_json_row(v, e) is .Some(row) {
+                items.push(row)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        if i > 0 { out.push_str(",") }
+        out.push_str(items[i])
+        continue(i + 1)
+    }
+    out.push_str("]")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn entry_search_json_row(v: Vault, e: Entry) -> Option<str> needs { std.sys.Fs } {
+    match v.stat(e.id) {
+        .Err(_) => .None,
+        .Ok(st) => {
+            let path = entry_path(v, e.id)
+            let row = std.bytes.Bytes.new()
+            row.push_str("{")
+            row.push_str("\"id\":")
+            row.push_u64(e.id)
+            row.push_str(",\"name\":\"")
+            json_escape_into(mut row, e.name)
+            row.push_str("\",\"path\":\"")
+            json_escape_into(mut row, path)
+            row.push_str("\",\"is_dir\":")
+            if e.is_dir { row.push_str("true") } else { row.push_str("false") }
+            row.push_str(",\"original_size\":")
+            row.push_u64(st.original_size)
+            row.push_str(",\"stored_size\":")
+            row.push_u64(st.stored_size)
+            row.push_str(",\"mtime_secs\":")
+            row.push_u64(st.mtime_secs)
+            row.push_str("}")
+            .Some(std.text.from_utf8_lossy(row.view_of()))
+        },
+    }
+}
+
+pub fn Vault.flush(mut v: Vault) -> Result<(), VaultError> needs { std.sys.Fs } {
+    try {
+        v.persist()?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(.Io),
+    }
+}
+
+pub fn Vault.vault_stats(v: Vault) -> BloodVaultStats needs { std.sys.Fs } {
+    let file_count = 0u64
+    let dir_count = 0u64
+    let total_original = 0u64
+    let total_stored = 0u64
+    v.entries.for_each { _id, e =>
+        if e.is_dir {
+            dir_count += 1
+        } else {
+            file_count += 1
+            total_original += e.size
+            match v.stat(e.id) {
+                .Ok(st) => total_stored += st.stored_size,
+                .Err(_) => {},
+            }
+        }
+    }
+    let unique_chunks = 0u64
+    let total_refs = 0u64
+    v.chunk_refs.for_each { _hex, rc =>
+        unique_chunks += 1
+        total_refs += rc
+    }
+    BloodVaultStats {
+        file_count: file_count,
+        dir_count: dir_count,
+        total_original_bytes: total_original,
+        total_stored_bytes: total_stored,
+        unique_chunks: unique_chunks,
+        total_chunk_refs: total_refs,
+        dedup_saved_bytes: v.dedup_saved_bytes(),
+    }
+}
+
+pub fn Vault.dedup_saved_bytes(v: Vault) -> u64 needs { std.sys.Fs } {
+    let saved = 0u64
+    v.chunk_refs.for_each { hex, rc =>
+        if rc > 1 {
+            if parse_hash_hex(hex) is .Some(h) {
+                let sz = v.chunk_disk_size(h)
+                saved += sz * (rc - 1)
+            }
+        }
+    }
+    saved
+}
+
+pub fn parse_hash_hex(hex: str) -> Option<[u8; 32]> {
+    let bytes = std.text.from_hex(hex) ?? Vec.new<u8>()
+    if bytes.len() != 32 {
+        .None
+    } else {
+        let h: [u8; 32] = [0u8; 32]
+        loop (i: u64 = 0) {
+            if i >= 32 { break }
+            h[i] = bytes[i]
+            continue(i + 1)
+        }
+        .Some(h)
+    }
+}
+
+pub fn Vault.rename_entry(mut v: Vault, entry_id: u64, new_name: str) -> Result<(), VaultError> needs { std.sys.Fs, std.sys.Clock } {
+    if new_name.len() == 0 {
+        return .Err(.BadArg)
+    }
+    let e = v.entry(entry_id)?
+    let updated = Entry {
+        id: e.id,
+        parent_id: e.parent_id,
+        name: new_name.clone(),
+        is_dir: e.is_dir,
+        mtime_secs: now_secs(),
+        size: e.size,
+        chunks: e.chunks,
+    }
+    v.entries.insert(entry_id, updated)
+    save_vault(mut v)?
+    .Ok(())
+}
+
+pub fn compressible_ratio(sample: str) -> f64 {
+    let bytes = std.bytes.of_str(sample)
+    let compressed = std.compress.zstd.compress(bytes.view_of())
+    let sl = sample.len()
+    if sl == 0 { return 1.0 }
+    compressed.len().to_f64() / sl.to_f64()
+}
+
+@overflow(wrap)
+pub fn pseudo_byte(seed: u64, i: u64) -> u8 {
+    let x = seed ^ (i.wrapping_mul(6364136223846793005u64).wrapping_add(1))
+    x.to_u8()
+}
+
+pub fn fill_pseudo(mut out: [u8], seed: u64, base: u64) {
+    loop (i: u64 = 0) {
+        if i >= out.len() { break }
+        out[i] = pseudo_byte(seed, base + i)
+        continue(i + 1)
+    }
+}

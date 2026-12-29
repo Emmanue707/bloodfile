@@ -1,0 +1,91 @@
+namespace core
+
+pub struct ChunkPayload {
+    codec: u8,
+    raw_len: u64,
+    bytes: Vec<u8>,
+}
+
+pub fn blake3_chunk(data: [u8]) -> [u8; 32] {
+    std.hash.blake3(data)
+}
+
+pub fn compress_chunk(raw: [u8]) -> ChunkPayload {
+    let zout = Vec.new<u8>()
+    let scratch = std.compress.zstd.CompressScratch.new()
+    std.compress.zstd.compress_with_scratch_into(raw, mut scratch, mut zout)
+    if zout.len() >= raw.len() {
+        let rawv = Vec.new<u8>()
+        rawv.push_bytes(raw)
+        return ChunkPayload { codec: CODEC_RAW, raw_len: raw.len(), bytes: rawv }
+    }
+    ChunkPayload { codec: CODEC_ZSTD, raw_len: raw.len(), bytes: zout }
+}
+
+pub fn decompress_chunk(move payload: ChunkPayload) -> Vec<u8> fails { std.compress.zstd.Error } {
+    if payload.codec == CODEC_RAW {
+        return payload.bytes
+    }
+    if payload.codec != CODEC_ZSTD {
+        fail std.compress.zstd.Error.Corrupt
+    }
+    let out = Vec.new<u8>()
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    std.compress.zstd.decompress_with_scratch_into(payload.bytes.view_of(), payload.raw_len, mut scratch, mut out)?
+    out
+}
+
+pub fn read_u32_le(data: [u8], off: u64) -> u32 {
+    (data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)).to_u32()
+}
+
+pub fn encode_chunk_on_disk(codec: u8, raw_len: u64, stored: [u8]) -> Vec<u8> {
+    let crc = std.hash.crc32c(stored)
+    let out = Vec.new<u8>()
+    out.push_u32_le(CHUNK_MAGIC)
+    out.push_byte(codec)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u32_le(raw_len.to_u32())
+    out.push_u32_le(stored.len().to_u32())
+    out.push_u32_le(crc)
+    out.push_bytes(stored)
+    out
+}
+
+pub fn decode_chunk_file(data: [u8]) -> ChunkPayload fails { std.compress.zstd.Error } {
+    if data.len() < CHUNK_HEADER_LEN {
+        fail std.compress.zstd.Error.Truncated
+    }
+    let magic = read_u32_le(data, 0)
+    if magic != CHUNK_MAGIC {
+        fail std.compress.zstd.Error.BadMagic
+    }
+    let codec = data[4]
+    let raw_len = std.u32.to_u64(read_u32_le(data, 8))
+    let stored_len = std.u32.to_u64(read_u32_le(data, 12))
+    let crc_exp = read_u32_le(data, 16)
+    if data.len() < CHUNK_HEADER_LEN + stored_len {
+        fail std.compress.zstd.Error.Truncated
+    }
+    let stored = data[CHUNK_HEADER_LEN..CHUNK_HEADER_LEN + stored_len]
+    let crc_got = std.hash.crc32c(stored)
+    if crc_got != crc_exp {
+        fail std.compress.zstd.Error.ChecksumMismatch
+    }
+    let bytes = Vec.new<u8>()
+    bytes.push_bytes(stored)
+    ChunkPayload { codec: codec, raw_len: raw_len, bytes: bytes }
+}
+
+pub fn chunk_stored_size_on_disk(data: [u8]) -> u64 {
+    if data.len() < CHUNK_HEADER_LEN {
+        return data.len()
+    }
+    let stored_len = std.u32.to_u64(read_u32_le(data, 12))
+    CHUNK_HEADER_LEN + stored_len
+}

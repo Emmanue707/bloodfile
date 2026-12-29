@@ -1,0 +1,58 @@
+namespace core
+
+pub struct CachedChunk {
+    hash: [u8; 32],
+    data: Vec<u8>,
+}
+
+pub struct ChunkCache {
+    slots: Vec<CachedChunk>,
+}
+
+pub fn ChunkCache.new() -> ChunkCache {
+    ChunkCache { slots: Vec.new<CachedChunk>() }
+}
+
+pub fn ChunkCache.get(cache: ChunkCache, hash: [u8; 32]) -> Option<Vec<u8>> {
+    loop (i: u64 = 0) {
+        if i >= cache.slots.len() { break }
+        if bytes32_eq(cache.slots[i].hash, hash) {
+            return .Some(cache.slots[i].data.clone())
+        }
+        continue(i + 1)
+    }
+    .None
+}
+
+pub fn ChunkCache.put(mut cache: ChunkCache, hash: [u8; 32], move data: Vec<u8>) {
+    loop (i: u64 = 0) {
+        if i >= cache.slots.len() { break }
+        if bytes32_eq(cache.slots[i].hash, hash) {
+            cache.slots[i].data = data.clone()
+            return
+        }
+        continue(i + 1)
+    }
+    if cache.slots.len() >= CHUNK_CACHE_MAX {
+        let next = Vec.new<CachedChunk>()
+        loop (j: u64 = 1) {
+            if j >= cache.slots.len() { break }
+            let slot = cache.slots[j]
+            next.push(CachedChunk { hash: slot.hash, data: slot.data.clone() })
+            continue(j + 1)
+        }
+        cache.slots = next
+    }
+    cache.slots.push(CachedChunk { hash: hash, data: data.clone() })
+}
+
+pub fn bytes32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    loop (i: u64 = 0) {
+        if i >= 32 { break }
+        if a[i] != b[i] {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}

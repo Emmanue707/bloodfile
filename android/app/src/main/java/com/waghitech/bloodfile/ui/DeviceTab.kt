@@ -1,0 +1,112 @@
+package com.waghitech.bloodfile.ui
+
+import android.os.Environment
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import com.waghitech.bloodfile.vault.ROOT_ENTRY_ID
+import com.waghitech.bloodfile.vault.VaultRepository
+import java.io.File
+
+@Composable
+fun DeviceTab(onImported: () -> Unit = {}) {
+    val ctx = LocalContext.current
+    var currentDir by remember { mutableStateOf(Environment.getExternalStorageDirectory()) }
+
+    val pickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNullOrEmpty()) return@rememberLauncherForActivityResult
+        uris.forEach { uri ->
+            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
+            runCatching { VaultRepository.importFromUri(ctx, ROOT_ENTRY_ID, name, uri) }
+        }
+        onImported()
+    }
+
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Card(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+            Column(Modifier.padding(16.dp)) {
+                Text("Import via System Picker", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Works on Android 11–15 without broad storage permissions.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                TextButton(onClick = { pickerLauncher.launch(arrayOf("*/*")) }) {
+                    Text("Choose files to compress")
+                }
+            }
+        }
+        val shortcuts = listOf(
+            Environment.DIRECTORY_DOWNLOADS,
+            Environment.DIRECTORY_DOCUMENTS,
+            Environment.DIRECTORY_DCIM,
+            Environment.DIRECTORY_MOVIES,
+        ).mapNotNull { dir ->
+            Environment.getExternalStoragePublicDirectory(dir).takeIf { it.exists() }
+        }
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()).fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            shortcuts.forEach { dir ->
+                FilterChip(
+                    selected = currentDir == dir,
+                    onClick = { currentDir = dir },
+                    label = { Text(dir.name) },
+                )
+            }
+        }
+        Text("Browse: ${currentDir.path}", style = MaterialTheme.typography.labelLarge)
+        if (currentDir.parentFile != null) {
+            TextButton(onClick = { currentDir = currentDir.parentFile!! }) { Text("Up") }
+        }
+        val entries = remember(currentDir) {
+            currentDir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList()
+        }
+        LazyColumn(Modifier.weight(1f)) {
+            items(entries, key = { it.absolutePath }) { file ->
+                DeviceFileRow(file, onNavigate = { currentDir = it }, onCompress = {
+                    val parent = ROOT_ENTRY_ID
+                    runCatching { VaultRepository.importFromPath(ctx, parent, file.name, file) }
+                    onImported()
+                })
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceFileRow(file: File, onNavigate: (File) -> Unit, onCompress: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().clickable {
+            if (file.isDirectory) onNavigate(file) else onCompress()
+        }.padding(vertical = 8.dp),
+    ) {
+        Text(if (file.isDirectory) "📁 ${file.name}" else file.name, style = MaterialTheme.typography.bodyLarge)
+        if (!file.isDirectory) {
+            Text("Tap to compress into vault", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
