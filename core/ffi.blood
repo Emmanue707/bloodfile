@@ -1,0 +1,270 @@
+namespace core
+
+pub fn cstr_to_str(c: std.ffi.CStr) -> Result<str, ()> {
+    try {
+        .Ok(c.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(()),
+    }
+}
+
+@export("blood_vault_open")
+pub fn blood_vault_open(path: std.ffi.CStr) -> u64 {
+    provide { std.sys.Host } {
+        match cstr_to_str(path) {
+        .Err(()) => 0,
+        .Ok(dir) => if dir.len() == 0 {
+            0
+        } else {
+            match open_vault(dir) {
+                .Ok(v) => match std.hot.try_box_new_shared(v) {
+                    .Ok(h) => h,
+                    .Err(_) => 0,
+                },
+                .Err(_) => 0,
+            }
+        },
+        }
+    }
+}
+
+@export("blood_vault_close")
+pub fn blood_vault_close(handle: u64) -> i32 {
+    provide { std.sys.Host } {
+        let flushed = std.hot.try_with_box_mut(handle, { mut v: Vault =>
+            try {
+                v.persist()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        })
+        match flushed {
+            .Some(true) => if std.hot.try_box_drop<Vault>(handle) { 0 } else { -1 },
+            .Some(false) => -4,
+            .None => -1,
+        }
+    }
+}
+
+@export("blood_vault_import_file")
+pub fn blood_vault_import_file(handle: u64, parent_id: u64, name: std.ffi.CStr, src: std.ffi.CStr) -> i64 {
+    provide { std.sys.Host } {
+        match (cstr_to_str(name), cstr_to_str(src)) {
+            (.Ok(n), .Ok(sp)) => if n.len() == 0 || sp.len() == 0 {
+                ERR_BAD_ARG
+            } else {
+                match std.hot.try_with_box_mut(handle, { mut v: Vault => v.import_file(parent_id, n, sp) }) {
+                    .Some(.Ok(id)) => id.to_i64(),
+                    .Some(.Err(e)) => VaultError.to_ffi(e),
+                    .None => ERR_GENERIC,
+                }
+            },
+            _ => ERR_BAD_ARG,
+        }
+    }
+}
+
+@export("blood_vault_export_file")
+pub fn blood_vault_export_file(handle: u64, entry_id: u64, dst: std.ffi.CStr) -> i32 {
+    provide { std.sys.Host } {
+        match cstr_to_str(dst) {
+            .Err(()) => ERR_BAD_ARG.to_i32(),
+            .Ok(path) => if path.len() == 0 {
+                ERR_BAD_ARG.to_i32()
+            } else {
+                match std.hot.try_with_box_mut(handle, { mut v: Vault => v.export_file(entry_id, path) }) {
+                    .Some(.Ok(())) => 0,
+                    .Some(.Err(e)) => VaultError.to_ffi(e).to_i32(),
+                    .None => ERR_GENERIC.to_i32(),
+                }
+            },
+        }
+    }
+}
+
+@export("blood_vault_create_file")
+pub fn blood_vault_create_file(handle: u64, parent_id: u64, name: std.ffi.CStr) -> i64 {
+    provide { std.sys.Host } {
+        match cstr_to_str(name) {
+            .Err(()) => ERR_BAD_ARG,
+            .Ok(n) => if n.len() == 0 {
+                ERR_BAD_ARG
+            } else {
+                match std.hot.try_with_box_mut(handle, { mut v: Vault => v.create_file(parent_id, n) }) {
+                    .Some(.Ok(id)) => id.to_i64(),
+                    .Some(.Err(e)) => VaultError.to_ffi(e),
+                    .None => ERR_GENERIC,
+                }
+            },
+        }
+    }
+}
+
+@export("blood_vault_flush")
+pub fn blood_vault_flush(handle: u64) -> i32 {
+    provide { std.sys.Host } {
+        match std.hot.try_with_box_mut(handle, { mut v: Vault => v.flush() }) {
+            .Some(.Ok(())) => 0,
+            .Some(.Err(e)) => VaultError.to_ffi(e).to_i32(),
+            .None => ERR_GENERIC.to_i32(),
+        }
+    }
+}
+
+@export("blood_vault_stats")
+pub fn blood_vault_stats(handle: u64, mut out: BloodVaultStats) -> i32 {
+    provide { std.sys.Host } {
+        match std.hot.try_with_box(handle, { v: Vault => v.vault_stats() }) {
+            .Some(st) => {
+                out = st
+                0
+            },
+            .None => ERR_GENERIC.to_i32(),
+        }
+    }
+}
+
+@export("blood_vault_mkdir")
+pub fn blood_vault_mkdir(handle: u64, parent_id: u64, name: std.ffi.CStr) -> i64 {
+    provide { std.sys.Host } {
+        match cstr_to_str(name) {
+            .Err(()) => ERR_BAD_ARG,
+            .Ok(n) => if n.len() == 0 {
+                ERR_BAD_ARG
+            } else {
+                match std.hot.try_with_box_mut(handle, { mut v: Vault => v.mkdir(parent_id, n) }) {
+                    .Some(.Ok(id)) => id.to_i64(),
+                    .Some(.Err(e)) => VaultError.to_ffi(e),
+                    .None => ERR_GENERIC,
+                }
+            },
+        }
+    }
+}
+
+@export("blood_vault_delete")
+pub fn blood_vault_delete(handle: u64, entry_id: u64) -> i32 {
+    provide { std.sys.Host } {
+        match std.hot.try_with_box_mut(handle, { mut v: Vault => v.delete_entry(entry_id) }) {
+            .Some(.Ok(())) => 0,
+            .Some(.Err(e)) => VaultError.to_ffi(e).to_i32(),
+            .None => ERR_GENERIC.to_i32(),
+        }
+    }
+}
+
+@export("blood_vault_read")
+pub fn blood_vault_read(handle: u64, entry_id: u64, offset: u64, mut buf: [u8]) -> i64 {
+    provide { std.sys.Host } {
+        let max = buf.len()
+        match std.hot.try_with_box_mut(handle, { mut v: Vault => v.read_range(entry_id, offset, max) }) {
+            .Some(.Ok(data)) => {
+                let n = if data.len() > buf.len() { buf.len() } else { data.len() }
+                loop (i: u64 = 0) {
+                    if i >= n { break }
+                    buf[i] = data[i]
+                    continue(i + 1)
+                }
+                n.to_i64()
+            },
+            .Some(.Err(e)) => VaultError.to_ffi(e),
+            .None => ERR_GENERIC,
+        }
+    }
+}
+
+@export("blood_vault_write")
+pub fn blood_vault_write(handle: u64, entry_id: u64, offset: u64, data: [u8]) -> i64 {
+    provide { std.sys.Host } {
+        match std.hot.try_with_box_mut(handle, { mut v: Vault => v.write_at(entry_id, offset, data) }) {
+            .Some(.Ok(n)) => n.to_i64(),
+            .Some(.Err(e)) => VaultError.to_ffi(e),
+            .None => ERR_GENERIC,
+        }
+    }
+}
+
+@export("blood_vault_truncate")
+pub fn blood_vault_truncate(handle: u64, entry_id: u64, new_size: u64) -> i32 {
+    provide { std.sys.Host } {
+        match std.hot.try_with_box_mut(handle, { mut v: Vault => v.truncate(entry_id, new_size) }) {
+            .Some(.Ok(())) => 0,
+            .Some(.Err(e)) => VaultError.to_ffi(e).to_i32(),
+            .None => ERR_GENERIC.to_i32(),
+        }
+    }
+}
+
+@export("blood_vault_stat")
+pub fn blood_vault_stat(handle: u64, entry_id: u64, mut out: BloodVaultStat) -> i32 {
+    provide { std.sys.Host } {
+        match std.hot.try_with_box(handle, { v: Vault => v.stat(entry_id) }) {
+            .Some(.Ok(st)) => {
+                out = st
+                0
+            },
+            .Some(.Err(e)) => VaultError.to_ffi(e).to_i32(),
+            .None => ERR_GENERIC.to_i32(),
+        }
+    }
+}
+
+@export("blood_vault_rename")
+pub fn blood_vault_rename(handle: u64, entry_id: u64, new_name: std.ffi.CStr) -> i32 {
+    provide { std.sys.Host } {
+        match cstr_to_str(new_name) {
+            .Err(()) => ERR_BAD_ARG.to_i32(),
+            .Ok(n) => if n.len() == 0 {
+                ERR_BAD_ARG.to_i32()
+            } else {
+                match std.hot.try_with_box_mut(handle, { mut v: Vault => v.rename_entry(entry_id, n) }) {
+                    .Some(.Ok(())) => 0,
+                    .Some(.Err(e)) => VaultError.to_ffi(e).to_i32(),
+                    .None => ERR_GENERIC.to_i32(),
+                }
+            },
+        }
+    }
+}
+
+@export("blood_vault_list_children_json")
+pub fn blood_vault_list_children_json(handle: u64, parent_id: u64, mut buf: [u8]) -> i64 {
+    provide { std.sys.Host } {
+        match std.hot.try_with_box(handle, { v: Vault => v.list_children_json(parent_id) }) {
+            .Some(json) => write_json_to_buf(json, mut buf),
+            .None => ERR_GENERIC,
+        }
+    }
+}
+
+@export("blood_vault_search")
+pub fn blood_vault_search(handle: u64, parent_id: u64, query: std.ffi.CStr, mut buf: [u8]) -> i64 {
+    provide { std.sys.Host } {
+        match cstr_to_str(query) {
+            .Err(()) => ERR_BAD_ARG,
+            .Ok(q) => if q.len() == 0 {
+                ERR_BAD_ARG
+            } else {
+                match std.hot.try_with_box(handle, { v: Vault => v.search_json(parent_id, q) }) {
+                    .Some(json) => write_json_to_buf(json, mut buf),
+                    .None => ERR_GENERIC,
+                }
+            },
+        }
+    }
+}
+
+pub fn write_json_to_buf(json: str, mut buf: [u8]) -> i64 {
+    let bytes = std.bytes.of_str(json)
+    if bytes.len() > buf.len() {
+        -(bytes.len().to_i64() + 1)
+    } else {
+        loop (i: u64 = 0) {
+            if i >= bytes.len() { break }
+            buf[i] = bytes[i]
+            continue(i + 1)
+        }
+        bytes.len().to_i64()
+    }
+}
