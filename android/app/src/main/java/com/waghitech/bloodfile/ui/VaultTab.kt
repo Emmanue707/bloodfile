@@ -22,8 +22,10 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -47,8 +49,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import android.widget.Toast
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.waghitech.bloodfile.provider.DocumentIds
+import com.waghitech.bloodfile.shrink.SmartShrinkImporter
+import com.waghitech.bloodfile.shrink.SmartShrinkPrefs
 import com.waghitech.bloodfile.vault.Formatters
 import com.waghitech.bloodfile.vault.MimeTypes
 import com.waghitech.bloodfile.vault.VaultEntry
@@ -69,13 +74,23 @@ fun VaultTab(vm: VaultViewModel = viewModel()) {
     var exportTarget by remember { mutableStateOf<VaultEntry?>(null) }
     var newFolderDialog by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
+    val shrinkPrefs = remember { SmartShrinkPrefs(ctx) }
+    var smartShrinkOn by remember { mutableStateOf(shrinkPrefs.enabled) }
+    var smartShrinkInfo by remember { mutableStateOf(false) }
+    val importer = remember { SmartShrinkImporter.get() }
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNullOrEmpty()) return@rememberLauncherForActivityResult
         val parent = vm.currentParentId()
         uris.forEach { uri ->
             val name = uri.lastPathSegment?.substringAfterLast('/') ?: "import-${System.currentTimeMillis()}"
-            runCatching { VaultRepository.importFromUri(ctx, parent, name, uri) }
+            runCatching {
+                importer.importFromUri(ctx, parent, name, uri, smartShrinkOn)
+            }.onSuccess { outcome ->
+                outcome.feedback?.let { msg ->
+                    Toast.makeText(ctx, "$name: $msg", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
         vm.refresh()
     }
@@ -90,7 +105,23 @@ fun VaultTab(vm: VaultViewModel = viewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(title = { Text("Compressed Vault") })
+            TopAppBar(
+                title = { Text("Compressed Vault") },
+                actions = {
+                    IconButton(onClick = { smartShrinkInfo = true }) {
+                        Icon(Icons.Default.Info, contentDescription = "About Smart Shrink")
+                    }
+                    FilterChip(
+                        selected = smartShrinkOn,
+                        onClick = {
+                            smartShrinkOn = !smartShrinkOn
+                            shrinkPrefs.enabled = smartShrinkOn
+                        },
+                        label = { Text("Smart Shrink") },
+                        modifier = Modifier.padding(end = 8.dp),
+                    )
+                },
+            )
         },
         floatingActionButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -211,6 +242,23 @@ fun VaultTab(vm: VaultViewModel = viewModel()) {
                 }) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } },
+        )
+    }
+
+    if (smartShrinkInfo) {
+        AlertDialog(
+            onDismissRequest = { smartShrinkInfo = false },
+            title = { Text("Smart Shrink") },
+            text = {
+                Text(
+                    "Optional pre-compression on import: photos to WebP and videos to HEVC/H.264 " +
+                        "(max 1080p). The vault keeps the smaller of the original and shrunk file. " +
+                        "Off by default — Blood chunking stays lossless.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { smartShrinkInfo = false }) { Text("OK") }
+            },
         )
     }
 

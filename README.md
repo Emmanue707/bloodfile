@@ -1,6 +1,12 @@
 # BloodFile
 
-BloodFile is a compressed personal file vault for Android. The **core** is written in [Blood](https://github.com/bloodlang/blood) v0.0.26: streaming Zstandard compression, BLAKE3 content-defined chunking, and chunk-level deduplication. The **Android shell** is a thin Kotlin layer with a JNI bridge and a `DocumentsProvider` so other apps can open vault files on demand—decompressed in memory through a proxy file descriptor, with **no long-lived unpacked copies** on disk.
+![Powered by Blood](https://img.shields.io/badge/Powered%20by-Blood%20v0.0.26-crimson)
+![Android](https://img.shields.io/badge/Android-arm64--v8a%20(API%2028%2B)-3DDC84?logo=android&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-blue.svg)
+
+BloodFile is a compressed personal file vault for Android. The **core** is written in [Blood](https://github.com/anomalyco/blood) v0.0.26: streaming Zstandard compression, BLAKE3 content-defined chunking, and chunk-level deduplication. The **Android shell** is a thin Kotlin layer with a JNI bridge and a `DocumentsProvider` so other apps can open vault files on demand—decompressed in memory through a proxy file descriptor, with **no long-lived unpacked copies** on disk.
+
+> **Note:** Blood is new enough that GitHub Linguist does not index `.blood` files yet; the language bar may under-report Blood. The `core/` tree is 100% Blood.
 
 ## Architecture
 
@@ -17,7 +23,8 @@ BloodFile is a compressed personal file vault for Android. The **core** is writt
 ```
 
 - **Vault storage** lives under the app's private `filesDir/vault` directory.
-- **Import** compresses and deduplicates source files into the vault.
+- **Import** compresses and deduplicates source files into the vault (lossless by default).
+- **Smart Shrink** (optional, off by default): on import, photos may be re-encoded to WebP and videos to HEVC/H.264 when that yields a smaller file; otherwise the original is kept.
 - **Open / read / write** via `content://com.waghitech.bloodfile.documents/...` streams through the core; `flush` on release drops temporary decode state.
 
 ## Build — Blood core
@@ -46,6 +53,8 @@ Optional release signing (otherwise the release APK is signed with the debug key
 - `BLOODFILE_KEYSTORE_PASSWORD`
 - `BLOODFILE_KEY_ALIAS`
 - `BLOODFILE_KEY_PASSWORD`
+
+CI can decode `BLOODFILE_KEYSTORE_BASE64` into a keystore path before `assembleRelease`. Forks without these secrets still build with the debug signing fallback.
 
 ## License
 

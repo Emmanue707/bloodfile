@@ -13,8 +13,8 @@ android {
         applicationId = "com.waghitech.bloodfile"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -26,14 +26,20 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    fun propOrEnv(key: String): String? {
+        val prop = findProperty(key)?.toString()?.takeIf { it.isNotBlank() }
+        if (prop != null) return prop
+        return System.getenv(key)?.takeIf { it.isNotBlank() }
+    }
+
     signingConfigs {
         create("release") {
-            val keystorePath = System.getenv("BLOODFILE_KEYSTORE_PATH")
+            val keystorePath = propOrEnv("BLOODFILE_KEYSTORE_PATH")
             if (!keystorePath.isNullOrBlank()) {
                 storeFile = file(keystorePath)
-                storePassword = System.getenv("BLOODFILE_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("BLOODFILE_KEY_ALIAS") ?: ""
-                keyPassword = System.getenv("BLOODFILE_KEY_PASSWORD") ?: ""
+                storePassword = propOrEnv("BLOODFILE_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = propOrEnv("BLOODFILE_KEY_ALIAS") ?: ""
+                keyPassword = propOrEnv("BLOODFILE_KEY_PASSWORD") ?: ""
             }
         }
     }
@@ -41,7 +47,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            val keystorePath = System.getenv("BLOODFILE_KEYSTORE_PATH")
+            val keystorePath = propOrEnv("BLOODFILE_KEYSTORE_PATH")
             signingConfig = if (!keystorePath.isNullOrBlank()) {
                 signingConfigs.getByName("release")
             } else {

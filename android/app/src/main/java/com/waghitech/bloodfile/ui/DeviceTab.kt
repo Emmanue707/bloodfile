@@ -27,20 +27,31 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import android.widget.Toast
+import com.waghitech.bloodfile.shrink.SmartShrinkImporter
+import com.waghitech.bloodfile.shrink.SmartShrinkPrefs
 import com.waghitech.bloodfile.vault.ROOT_ENTRY_ID
-import com.waghitech.bloodfile.vault.VaultRepository
 import java.io.File
 
 @Composable
 fun DeviceTab(onImported: () -> Unit = {}) {
     val ctx = LocalContext.current
     var currentDir by remember { mutableStateOf(Environment.getExternalStorageDirectory()) }
+    val shrinkPrefs = remember { SmartShrinkPrefs(ctx) }
+    val importer = remember { SmartShrinkImporter.get() }
 
     val pickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNullOrEmpty()) return@rememberLauncherForActivityResult
+        val smartShrinkOn = shrinkPrefs.enabled
         uris.forEach { uri ->
             val name = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
-            runCatching { VaultRepository.importFromUri(ctx, ROOT_ENTRY_ID, name, uri) }
+            runCatching {
+                importer.importFromUri(ctx, ROOT_ENTRY_ID, name, uri, smartShrinkOn)
+            }.onSuccess { outcome ->
+                outcome.feedback?.let { msg ->
+                    Toast.makeText(ctx, "$name: $msg", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
         onImported()
     }
@@ -89,7 +100,13 @@ fun DeviceTab(onImported: () -> Unit = {}) {
             items(entries, key = { it.absolutePath }) { file ->
                 DeviceFileRow(file, onNavigate = { currentDir = it }, onCompress = {
                     val parent = ROOT_ENTRY_ID
-                    runCatching { VaultRepository.importFromPath(ctx, parent, file.name, file) }
+                    runCatching {
+                        importer.importFromPath(ctx, parent, file.name, file, shrinkPrefs.enabled)
+                    }.onSuccess { outcome ->
+                        outcome.feedback?.let { msg ->
+                            Toast.makeText(ctx, "${file.name}: $msg", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                     onImported()
                 })
             }
