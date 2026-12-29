@@ -21,4 +21,6 @@ object BloodVaultNative {
     external fun vaultStats(handle: Long): LongArray?
     external fun listChildrenJson(handle: Long, parentId: Long): ByteArray?
     external fun searchJson(handle: Long, parentId: Long, query: String): ByteArray?
+
+    external fun blake3File(path: String): ByteArray?
 }

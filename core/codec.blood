@@ -6,8 +6,29 @@ pub struct ChunkPayload {
     bytes: Vec<u8>,
 }
 
+pub const FILE_HASH_READ_SIZE: u64 = 262144
+
 pub fn blake3_chunk(data: [u8]) -> [u8; 32] {
     std.hash.blake3(data)
+}
+
+pub fn blake3_file(path: str) -> Result<[u8; 32], ()> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close(move fd)?
+        let hasher = std.hash.Blake3.new()
+        loop {
+            let buf = std.bytes.Bytes.with_capacity(FILE_HASH_READ_SIZE)
+            let n = std.sys.Fs.read_some_max(fd, mut buf, FILE_HASH_READ_SIZE)?
+            if n == 0 {
+                break
+            }
+            std.hash.Blake3.update(mut hasher, buf.view_of()[0..n])
+        }
+        .Ok(std.hash.Blake3.finish(hasher))
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
 }
 
 pub fn compress_chunk(raw: [u8]) -> ChunkPayload {

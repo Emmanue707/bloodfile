@@ -57,6 +57,7 @@ _Static_assert(sizeof(core_BloodVaultStats) == 56, "core_BloodVaultStats size mi
 _Static_assert(_Alignof(core_BloodVaultStats) == 8, "core_BloodVaultStats alignment mismatch");
 #endif
 
+extern int32_t blood_blake3_file(const uint8_t *path_ptr, uint64_t path_len, uint8_t *out_hash);
 extern int32_t blood_vault_close(uint64_t handle);
 extern int64_t blood_vault_create_file(uint64_t handle, uint64_t parent_id, const char *name);
 extern int32_t blood_vault_delete(uint64_t handle, uint64_t entry_id);

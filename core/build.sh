@@ -37,9 +37,9 @@ blood build . \
 
 file "$SO"
 if command -v llvm-nm >/dev/null 2>&1; then
-  llvm-nm -g --defined-only "$SO" | grep 'blood_vault_' || true
+  llvm-nm -g --defined-only "$SO" | grep -E 'blood_vault_|blood_blake3_file' || true
 else
-  nm -g --defined-only "$SO" | grep 'blood_vault_' || true
+  nm -g --defined-only "$SO" | grep -E 'blood_vault_|blood_blake3_file' || true
 fi
 
 echo "Built $SO"
