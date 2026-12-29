@@ -252,6 +252,23 @@ Java_com_waghitech_bloodfile_nativebridge_BloodVaultNative_listChildrenJson(JNIE
 }
 
 JNIEXPORT jbyteArray JNICALL
+Java_com_waghitech_bloodfile_nativebridge_BloodVaultNative_blake3File(JNIEnv *env, jclass clazz, jstring path) {
+    ensure_blood_thread();
+    const char *cpath = (*env)->GetStringUTFChars(env, path, NULL);
+    if (!cpath) return NULL;
+    uint8_t digest[32];
+    int32_t rc = blood_blake3_file((const uint8_t *)cpath, strlen(cpath), digest);
+    (*env)->ReleaseStringUTFChars(env, path, cpath);
+    if (rc != 0) {
+        LOGW("blake3File failed rc=%d trap=%d", rc, blood_last_trap_code());
+        return NULL;
+    }
+    jbyteArray arr = (*env)->NewByteArray(env, 32);
+    if (arr) (*env)->SetByteArrayRegion(env, arr, 0, 32, (const jbyte *)digest);
+    return arr;
+}
+
+JNIEXPORT jbyteArray JNICALL
 Java_com_waghitech_bloodfile_nativebridge_BloodVaultNative_searchJson(JNIEnv *env, jclass clazz, jlong handle,
                                                                         jlong parent_id, jstring query) {
     ensure_blood_thread();

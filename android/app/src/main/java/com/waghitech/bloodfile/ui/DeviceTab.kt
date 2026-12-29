@@ -31,12 +31,22 @@ import android.widget.Toast
 import com.waghitech.bloodfile.shrink.SmartShrinkImporter
 import com.waghitech.bloodfile.shrink.SmartShrinkPrefs
 import com.waghitech.bloodfile.vault.ROOT_ENTRY_ID
+import com.waghitech.bloodfile.util.PinnedFoldersPrefs
 import java.io.File
 
 @Composable
-fun DeviceTab(onImported: () -> Unit = {}) {
+fun DeviceTab(
+    onImported: () -> Unit = {},
+    searchQuery: String = "",
+    initialDir: File? = null,
+    onPinnedChange: () -> Unit = {},
+) {
     val ctx = LocalContext.current
-    var currentDir by remember { mutableStateOf(Environment.getExternalStorageDirectory()) }
+    val pinPrefs = remember { PinnedFoldersPrefs(ctx) }
+    var pinTick by remember { mutableStateOf(0) }
+    var currentDir by remember(initialDir) {
+        mutableStateOf(initialDir ?: Environment.getExternalStorageDirectory())
+    }
     val shrinkPrefs = remember { SmartShrinkPrefs(ctx) }
     val importer = remember { SmartShrinkImporter.get() }
 
@@ -93,12 +103,32 @@ fun DeviceTab(onImported: () -> Unit = {}) {
         if (currentDir.parentFile != null) {
             TextButton(onClick = { currentDir = currentDir.parentFile!! }) { Text("Up") }
         }
-        val entries = remember(currentDir) {
-            currentDir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList()
+        val q = searchQuery.trim().lowercase()
+        val entries = remember(currentDir, q) {
+            val list = currentDir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                ?: emptyList()
+            if (q.isEmpty()) list
+            else list.filter {
+                it.name.lowercase().contains(q) || it.absolutePath.lowercase().contains(q)
+            }
         }
         LazyColumn(Modifier.weight(1f)) {
+            val _pins = pinTick
             items(entries, key = { it.absolutePath }) { file ->
-                DeviceFileRow(file, onNavigate = { currentDir = it }, onCompress = {
+                val pinned = file.isDirectory &&
+                    pinPrefs.isPinned(PinnedFoldersPrefs.PinnedItem.folderKey(file.absolutePath))
+                DeviceFileRow(
+                    file,
+                    pinned = pinned,
+                    onNavigate = { currentDir = it },
+                    onTogglePin = {
+                        if (file.isDirectory) {
+                            pinPrefs.toggleFolderPin(file.absolutePath, file.name)
+                            pinTick++
+                            onPinnedChange()
+                        }
+                    },
+                    onCompress = {
                     val parent = ROOT_ENTRY_ID
                     runCatching {
                         importer.importFromPath(ctx, parent, file.name, file, shrinkPrefs.enabled)
@@ -108,22 +138,37 @@ fun DeviceTab(onImported: () -> Unit = {}) {
                         }
                     }
                     onImported()
-                })
+                },
+                )
             }
         }
     }
 }
 
 @Composable
-private fun DeviceFileRow(file: File, onNavigate: (File) -> Unit, onCompress: () -> Unit) {
-    Column(
+private fun DeviceFileRow(
+    file: File,
+    pinned: Boolean,
+    onNavigate: (File) -> Unit,
+    onTogglePin: () -> Unit,
+    onCompress: () -> Unit,
+) {
+    Row(
         Modifier.fillMaxWidth().clickable {
             if (file.isDirectory) onNavigate(file) else onCompress()
         }.padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(if (file.isDirectory) "📁 ${file.name}" else file.name, style = MaterialTheme.typography.bodyLarge)
-        if (!file.isDirectory) {
-            Text("Tap to compress into vault", style = MaterialTheme.typography.bodySmall)
+        Column(Modifier.weight(1f)) {
+            Text(if (file.isDirectory) "📁 ${file.name}" else file.name, style = MaterialTheme.typography.bodyLarge)
+            if (!file.isDirectory) {
+                Text("Tap to compress into vault", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        if (file.isDirectory) {
+            TextButton(onClick = onTogglePin) {
+                Text(if (pinned) "Unpin" else "Pin")
+            }
         }
     }
 }

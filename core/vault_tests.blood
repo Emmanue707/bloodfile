@@ -182,6 +182,59 @@ test "delete mkdir search list" {
     }
 }
 
+test "blake3_file streaming hash" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bv-blake3") { root =>
+            let text = "bloodfile blake3 file hash test payload\n"
+            let src = std.path.join(root, "a.txt")
+            std.sys.write_text(src, text)?
+            let h1 = match blake3_file(src) {
+                .Ok(d) => d,
+                .Err(()) => {
+                    assert false
+                    [0u8; 32]
+                },
+            }
+            let direct = std.hash.blake3(std.bytes.of_str(text))
+            loop (i: u64 = 0) {
+                if i >= 32 { break }
+                assert h1[i] == direct[i]
+                continue(i + 1)
+            }
+            let big = std.path.join(root, "big.bin")
+            let chunk = Vec.filled<u8>(FILE_HASH_READ_SIZE + 511, 0xabu8)
+            std.sys.Fs.write(big, chunk)?
+            let h2 = match blake3_file(big) {
+                .Ok(d) => d,
+                .Err(()) => {
+                    assert false
+                    [0u8; 32]
+                },
+            }
+            let whole = std.hash.blake3(chunk.view_of())
+            loop (i: u64 = 0) {
+                if i >= 32 { break }
+                assert h2[i] == whole[i]
+                continue(i + 1)
+            }
+            let copy = std.path.join(root, "copy.bin")
+            std.sys.Fs.write(copy, chunk)?
+            let h3 = match blake3_file(copy) {
+                .Ok(d) => d,
+                .Err(()) => {
+                    assert false
+                    [0u8; 32]
+                },
+            }
+            loop (i: u64 = 0) {
+                if i >= 32 { break }
+                assert h2[i] == h3[i]
+                continue(i + 1)
+            }
+        }?
+    }
+}
+
 test "4mb streaming import read timing" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bv-perf") { root =>
