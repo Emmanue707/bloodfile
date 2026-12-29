@@ -61,7 +61,11 @@ import com.waghitech.bloodfile.vault.VaultRepository
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VaultTab(vm: VaultViewModel = viewModel()) {
+fun VaultTab(
+    vm: VaultViewModel = viewModel(),
+    embedded: Boolean = true,
+    hideInlineSearch: Boolean = false,
+) {
     val ctx = LocalContext.current
     val stats by vm.stats.collectAsState()
     val entries by vm.entries.collectAsState()
@@ -105,23 +109,12 @@ fun VaultTab(vm: VaultViewModel = viewModel()) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("Compressed Vault") },
-                actions = {
-                    IconButton(onClick = { smartShrinkInfo = true }) {
-                        Icon(Icons.Default.Info, contentDescription = "About Smart Shrink")
-                    }
-                    FilterChip(
-                        selected = smartShrinkOn,
-                        onClick = {
-                            smartShrinkOn = !smartShrinkOn
-                            shrinkPrefs.enabled = smartShrinkOn
-                        },
-                        label = { Text("Smart Shrink") },
-                        modifier = Modifier.padding(end = 8.dp),
-                    )
-                },
-            )
+            if (!embedded) {
+                TopAppBar(
+                    title = { Text("Compressed Vault") },
+                    actions = { VaultToolbarActions(smartShrinkOn, shrinkPrefs, { smartShrinkOn = it }, { smartShrinkInfo = true }) },
+                )
+            }
         },
         floatingActionButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -137,6 +130,15 @@ fun VaultTab(vm: VaultViewModel = viewModel()) {
         Column(
             Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp),
         ) {
+            if (embedded) {
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    VaultToolbarActions(smartShrinkOn, shrinkPrefs, { smartShrinkOn = it }, { smartShrinkInfo = true })
+                }
+            }
             stats?.let { st ->
                 Card(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
                     Column(Modifier.padding(16.dp)) {
@@ -152,13 +154,15 @@ fun VaultTab(vm: VaultViewModel = viewModel()) {
                     }
                 }
             }
-            OutlinedTextField(
-                value = query,
-                onValueChange = vm::setSearchQuery,
-                modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("Search vault…") },
-                singleLine = true,
-            )
+            if (!hideInlineSearch) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = vm::setSearchQuery,
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Search vault…") },
+                    singleLine = true,
+                )
+            }
             Row(
                 Modifier.fillMaxWidth().padding(vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -282,6 +286,27 @@ fun VaultTab(vm: VaultViewModel = viewModel()) {
             dismissButton = { TextButton(onClick = { newFolderDialog = false }) { Text("Cancel") } },
         )
     }
+}
+
+@Composable
+private fun VaultToolbarActions(
+    smartShrinkOn: Boolean,
+    shrinkPrefs: SmartShrinkPrefs,
+    onSmartShrinkChange: (Boolean) -> Unit,
+    onInfo: () -> Unit,
+) {
+    IconButton(onClick = onInfo) {
+        Icon(Icons.Default.Info, contentDescription = "About Smart Shrink")
+    }
+    FilterChip(
+        selected = smartShrinkOn,
+        onClick = {
+            val next = !smartShrinkOn
+            onSmartShrinkChange(next)
+            shrinkPrefs.enabled = next
+        },
+        label = { Text("Smart Shrink") },
+    )
 }
 
 @Composable
