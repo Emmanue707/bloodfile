@@ -4,7 +4,14 @@
 ![Android](https://img.shields.io/badge/Android-arm64--v8a%20(API%2028%2B)-3DDC84?logo=android&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 
-BloodFile is a compressed personal file vault for Android. The **core** is written in [Blood](https://github.com/anomalyco/blood) v0.0.26: streaming Zstandard compression, BLAKE3 content-defined chunking, and chunk-level deduplication. The **Android shell** is a thin Kotlin layer with a JNI bridge and a `DocumentsProvider` so other apps can open vault files on demand—decompressed in memory through a proxy file descriptor, with **no long-lived unpacked copies** on disk.
+BloodFile is a compressed personal file vault and **File Manager+** style browser for Android (**v0.3.0**). The **core** is written in [Blood](https://github.com/anomalyco/blood) v0.0.26: streaming Zstandard compression, BLAKE3 content-defined chunking, chunk-level deduplication, and a native `blood_blake3_file` API for streaming whole-file BLAKE3 hashes. The **Android shell** is Kotlin + Jetpack Compose with a JNI bridge and a `DocumentsProvider` so other apps can open vault files on demand—decompressed in memory through a proxy file descriptor, with **no long-lived unpacked copies** on disk.
+
+**v0.3.0 highlights (no ads, no premium upsells):**
+
+- Material 3 home grid with Compressed Vault, category shortcuts, Storage Analysis, and Recycle Bin
+- Live storage scanning with category breakdown, large-file list, cache cleanup, and duplicate detection (size grouping + Blood BLAKE3 hashing)
+- Slide-out navigation drawer with vault/storage stats
+- Soft-delete Recycle Bin with JSON manifest, restore, and permanent delete
 
 > **Note:** Blood is new enough that GitHub Linguist does not index `.blood` files yet; the language bar may under-report Blood. The `core/` tree is 100% Blood.
 
@@ -12,7 +19,7 @@ BloodFile is a compressed personal file vault for Android. The **core** is writt
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│  Jetpack Compose UI (Vault + Device tabs)               │
+│  Jetpack Compose UI (File Manager+ navigation)          │
 ├─────────────────────────────────────────────────────────┤
 │  VaultRepository (Kotlin)                               │
 ├─────────────────────────────────────────────────────────┤
